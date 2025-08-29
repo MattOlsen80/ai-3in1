@@ -1,16 +1,32 @@
 #!/usr/bin/env python3
-"""
-rag_agent.py
-────────────────────────────────────────────────────────────────────
-A *Retrieval-Augmented Generation* (RAG) demo + tool-calling agent.
+# rag_agent.py — now ends with an LLM-generated, human-friendly summary
+#
+# NEW FEATURES
+# ------------
+# • After tool calls succeed we invoke Llama-3 (via LangChain-Ollama) so the
+#   model writes a concise paragraph that includes:
+#       • Office name (if available) and city / country
+#       • Current weather (conditions + °F)
+#       • ONE interesting fact about the city
+# • Works even if the indexed PDF line is messy; we hand the *raw* top-hit
+#   line plus structured weather data to the LLM and let it compose.
+#
+# Prerequisites (additions)
+#   pip install langchain-ollama
+#
+# Example
+# -------
+#   Prompt:  paris marketing office
+#
+#   Top RAG hit:
+#     Paris Office 88 Champs-Élysées, Paris, France  95  9M  Marketing, Sales
+#
+#   Final summary:
+#     **Paris Office — Paris, France**  
+#     It’s currently Clear sky and 74.1 °F.  
+#     Fun fact: Paris’s Avenue des Champs-Élysées is often called “the world’s
+#     most beautiful avenue” and hosts the Tour de France finish each year.
 
-Pipeline
---------
-
-Dependencies
-------------
-    pip install sentence-transformers chromadb fastmcp requests tiktoken
-"""
 
 # ────────────────────────── standard libs ───────────────────────────
 import asyncio
@@ -26,6 +42,7 @@ from chromadb.config import Settings, DEFAULT_TENANT, DEFAULT_DATABASE
 from sentence_transformers import SentenceTransformer
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from langchain_ollama import ChatOllama          # NEW: local Llama 3.2
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # 1.  Config / constants                                             ║
@@ -61,6 +78,17 @@ def open_collection() -> chromadb.Collection:
 def rag_search(query: str,
                model: SentenceTransformer,
                coll: chromadb.Collection) -> List[str]:
+    """
+    Embed the *query*, search the vector DB, and return the text of the
+    top-k chunks (empty list if collection is empty).
+    """
+    q_emb = model.encode(query).tolist()
+    res = coll.query(
+        query_embeddings=[q_emb],
+        n_results=TOP_K,
+        include=["documents"],
+    )
+    return res["documents"][0] if res["documents"] else []
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # 3.  Information-extraction helpers                                 ║
@@ -158,10 +186,16 @@ async def run(prompt: str) -> None:
     1. Extract coordinates *or* city name.
     2. If only a city, geocode to lat/lon.
     3. Call MCP tools: get_weather → convert_c_to_f.
-    4. Print final weather.
+    4. Ask LLM to craft a human summary incl. interesting fact.
     """
+    embed_model = SentenceTransformer(EMBED_MODEL_NAME)
+    coll        = open_collection()
 
     # Vector search
+    rag_hits = rag_search(prompt, embed_model, coll)
+    top_hit  = rag_hits[0] if rag_hits else ""
+    if top_hit:
+        print("\nTop RAG hit:\n", top_hit, "\n")
 
     # — step 1: direct coordinates? —
     coords = find_coords([top_hit, prompt])
@@ -185,6 +219,20 @@ async def run(prompt: str) -> None:
     print(f"Using coordinates: {lat:.4f}, {lon:.4f}\n")
 
     # — step 3: call MCP tools —
+    async with Client(MCP_ENDPOINT) as mcp:
+        try:
+            w_raw = await mcp.call_tool("get_weather", {"lat": lat, "lon": lon})
+        except ToolError as e:
+            print(f"Error calling get_weather: {e}")
+            return
+
+        weather = unwrap(w_raw)
+        if not isinstance(weather, dict):
+            print(f"Unexpected get_weather result: {weather}")
+            return
+
+        temp_c = weather.get("temperature")
+        cond   = weather.get("conditions", "Unknown")
 
         try:
             tf_raw = await mcp.call_tool("convert_c_to_f", {"c": temp_c})
@@ -192,9 +240,42 @@ async def run(prompt: str) -> None:
         except (ToolError, ValueError) as e:
             print(f"Temperature conversion failed: {e}")
             return
+                
+    # — Step 4: LLM-crafted final summary —─────────────────────────
+    # 1. Strip any street-address segment so we don’t reveal an exact location.
+    #    Pattern: leading digits + word chars until the first comma.
+    safe_line = re.sub(r"\d+\s+\S+(?:\s+\S+)*,?\s*", "", top_hit, count=1).strip()
 
-    # — step 4: print result —
-    print(f"Weather: {cond}, {temp_f:.1f} °F\n")
+    # 2. Pull what looks like the city/country piece (everything *after* the
+    #    first comma), just for the model’s context.
+    city_part = ", ".join(top_hit.split(",", 2)[1:]).strip() or "N/A"
+
+    llm = ChatOllama(model="llama3.2", temperature=0.2)
+
+    system_msg = (
+        "You are a helpful business assistant. "
+        "It is safe to summarise this public-facing office information. "
+        "Do NOT reproduce any street address—only office name, city, "
+        "state, or country."
+    )
+
+    user_msg = (
+        "Using the details below, write **three short sentences** (≤60 words):\n"
+        f"• Office: {safe_line}\n"
+        f"• Location context: {city_part}\n"
+        f"• Weather: {cond}, {temp_f:.1f} °F\n\n"
+        "Sentence-1  → Office name + city/country.\n"
+        "Sentence-2  → Current weather.\n"
+        "Sentence-3  → One interesting fact about the city "
+        "(history, culture, or geography).\n"
+    )
+
+    summary = llm.invoke(
+        [{"role": "system", "content": system_msg},
+         {"role": "user",   "content": user_msg}]
+    ).content.strip()
+
+    print(summary + "\n")
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # 6.  Command-line REPL                                              ║

@@ -1,4 +1,26 @@
 #!/usr/bin/env python3
+"""
+weather_server.py
+────────────────────────────────────────────────────────────────────────
+A *minimal* FastMCP server that exposes two JSON-RPC tools:
+
+    1. get_weather(lat, lon)  → dict with °C, WMO code, description
+    2. convert_c_to_f(c)      → float (°F)
+
+Key design points
+-----------------
+* **Retry logic**: get_weather will automatically retry the upstream
+  Open-Meteo call up to three total attempts (initial + 2 retries) on
+  quota (429) or transient (5xx) errors, waiting 1.5 s, then 2.25 s.
+* **No custom FastMCP options**: we rely on the *default* HTTP transport,
+  which means clients must send the usual three headers:
+
+      Content-Type: application/json
+      Accept:       application/json, text/event-stream
+      X-Session-Id: <any value>
+
+  Official FastMCP clients add these automatically.
+"""
 
 from __future__ import annotations
 
@@ -81,10 +103,48 @@ def get_weather(lat: float, lon: float) -> dict:
             "conditions":  <friendly description>
         }
     """
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}&current_weather=true"
+    )
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            resp = session.get(url, timeout=15)
+
+            if resp.status_code in TRANSIENT_CODES:
+                # Force a retry for quota / backend errors
+                raise requests.HTTPError(resp.status_code)
+            resp.raise_for_status()
+
+            cw = resp.json()["current_weather"]
+            code = cw["weathercode"]
+            return {
+                "temperature": cw["temperature"],
+                "code":        code,
+                "conditions":  WEATHER_CODES.get(code, "Unknown"),
+            }
+
+        except (requests.RequestException, KeyError, ValueError):
+            # Re-raise on final attempt, otherwise wait and retry
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(BACKOFF_FACTOR ** (attempt - 1))
 
 @mcp.tool
+def convert_c_to_f(c: float) -> float:
+    """Simple Celsius → Fahrenheit conversion."""
+    return c * 9 / 5 + 32
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # 4.  Start the FastMCP HTTP server                                  ║
 # ╚══════════════════════════════════════════════════════════════════╝
 if __name__ == "__main__":
+    # `transport="http"` uses FastAPI + Uvicorn under the hood
+    # Endpoint: POST http://127.0.0.1:8000/mcp/
+    mcp.run(
+        transport="http",
+        host="127.0.0.1",
+        port=8000,
+        path="/mcp/",
+    )
